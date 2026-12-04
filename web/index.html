@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Nifty News Volatility Digest</title>
-  <meta name="description" content="Each trading morning, Indian market news since the last close is scored for likely volatility at the next open, with mapped NSE stocks and expected ranges.">
+  <meta name="description" content="Indian market news since the last close plus candle analysis, turned into an up / down trend call for NIFTY 50 and every mapped NSE stock, with a public direction-accuracy record.">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%232f6fbf'/><path d='M6 22l6-7 5 4 9-11' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -14,11 +14,12 @@
       <span class="logo" aria-hidden="true"></span>
       <div>
         <h1>Nifty News Volatility Digest</h1>
-        <p class="sub">Market-moving news since the last close, scored for volatility at the next open</p>
+        <p class="sub">Where the market and each stock is likely to move next: news + candles, judged on direction</p>
       </div>
     </div>
     <nav class="tabs" role="tablist">
       <button role="tab" class="tab active" data-view="digest" aria-selected="true">Today's digest</button>
+      <button role="tab" class="tab" data-view="charts" aria-selected="false">Charts</button>
       <button role="tab" class="tab" data-view="accuracy" aria-selected="false">Accuracy</button>
     </nav>
   </header>
@@ -81,6 +82,7 @@
     <main id="main">
       <section id="view-digest">
         <div class="metrics" id="metrics"></div>
+        <div class="market-call" id="marketCall" hidden></div>
         <div class="mood" id="mood" hidden></div>
         <div class="events" id="events" hidden></div>
         <p class="muted small" id="showing"></p>
@@ -91,19 +93,50 @@
         </details>
       </section>
 
+      <section id="view-charts" hidden>
+        <div class="chart-toolbar">
+          <label class="chart-search">
+            <span class="sr-only">Symbol</span>
+            <input type="search" id="chartSearch" list="chartSymbols" placeholder="Search symbol, e.g. HDFCBANK" autocomplete="off">
+            <datalist id="chartSymbols"></datalist>
+          </label>
+          <div class="seg" id="chartRanges" role="group" aria-label="Time range">
+            <button data-range="1M">1M</button><button data-range="3M">3M</button><button data-range="6M">6M</button><button data-range="1Y">1Y</button>
+            <button id="chartIntraday" class="seg-gap">15 min</button>
+          </div>
+        </div>
+        <div class="chart-layout">
+          <div class="chart-main">
+            <h2 class="chart-heading" id="chartTitle"></h2>
+            <p class="readout small" id="chartReadout"></p>
+            <div id="chartPrice" class="lw-box"></div>
+            <div id="chartRsi" class="lw-box rsi-box" hidden></div>
+            <div class="legend" id="chartLegend"></div>
+            <p class="muted small" id="chartAsOf"></p>
+          </div>
+          <aside class="chart-side">
+            <div id="chartForecast"></div>
+            <div class="a-cards" id="chartCards"></div>
+          </aside>
+        </div>
+      </section>
+
       <section id="view-accuracy" hidden>
-        <h2 class="section-title">Accuracy tracker</h2>
-        <p class="muted">Each morning the pipeline checks earlier digests against what actually happened in that session. Did the stock stay inside its expected range? For bullish and bearish items, did it close in the predicted direction?</p>
+        <h2 class="section-title">Trend accuracy</h2>
+        <p class="muted">The only score that counts: did the market go the way the forecast said? After each session closes, every earlier up / down call is checked against the actual close: next session, and 5 sessions later. How far it moved does not matter.</p>
         <div id="accuracyBody"></div>
       </section>
 
       <footer class="disclaimer">
-        <strong>Not investment advice.</strong> This digest is generated automatically from public headlines and an AI model's judgement, which can be wrong. Expected ranges are statistical estimates from recent volatility, not price predictions. Always read the original source and do your own research before trading.
+        <strong>Not investment advice.</strong> Trend calls are generated automatically from public headlines, an AI model's judgement and fixed technical rules. They are right only a little more often than a coin flip (see Accuracy), and ranges are statistical estimates from recent volatility. Always read the original source and do your own research before trading.
+        Charts by <a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView</a> Lightweight Charts™; prices from Yahoo Finance.
       </footer>
     </main>
   </div>
 
   <div class="tooltip" id="tooltip" role="status" hidden></div>
+  <script src="vendor/lightweight-charts.standalone.production.js"></script>
+  <script src="charts.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -18,7 +18,14 @@ const dates = existsSync(digestDir)
 for (const d of dates) cpSync(join(digestDir, `${d}.json`), join(out, "digests", `${d}.json`));
 writeFileSync(join(out, "digests", "index.json"), JSON.stringify(dates));
 
-for (const f of ["latest.json", "evaluation.csv"]) {
+// Candle files for the Charts tab (one JSON per symbol + index.json).
+const candleDir = join(src, "candles");
+const candleCount = existsSync(candleDir) ? readdirSync(candleDir).filter((f) => f.endsWith(".json")).length : 0;
+if (candleCount) cpSync(candleDir, join(out, "candles"), { recursive: true });
+
+for (const f of ["latest.json", "evaluation.csv", "trend_evaluation.csv"]) {
   if (existsSync(join(src, f))) cpSync(join(src, f), join(out, f));
 }
-console.log(`web/data ready: ${dates.length} digests${existsSync(join(src, "evaluation.csv")) ? " + evaluation.csv" : ""}`);
+console.log(`web/data ready: ${dates.length} digests, ${candleCount} candle files` +
+  `${existsSync(join(src, "trend_evaluation.csv")) ? " + trend_evaluation.csv" : ""}` +
+  `${existsSync(join(src, "evaluation.csv")) ? " + evaluation.csv" : ""}`);

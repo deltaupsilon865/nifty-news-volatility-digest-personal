@@ -42,8 +42,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # Add only paths that exist: one missing pathspec makes `git add` stage nothing.
-          for p in data/digests data/latest.json data/evaluation.csv data/reference; do
-            if [ -e "$p" ]; then git add -- "$p"; fi
+          for p in data/digests data/latest.json data/evaluation.csv data/trend_evaluation.csv data/candles data/reference; do
+            if [ -e "$p" ]; then git add -A -- "$p"; fi
           done
           git status --short data
           if git diff --cached --quiet; then

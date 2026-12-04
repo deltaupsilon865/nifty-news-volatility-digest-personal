@@ -100,6 +100,7 @@ def run(now: datetime | None = None) -> int:
     # Stage 3: LLM judge
     from scoring.judge import Judge, day_context
     from volatility.ranges import PriceStore, expected_range, yahoo_ticker
+    from volatility.trend import skew_direction
     prices = PriceStore(today=now.date())
     vix_t = settings.get("vix_ticker", "^INDIAVIX")
     nifty_t = yahoo_ticker(settings["mapping"]["index_symbol"], is_index=True)
@@ -158,19 +159,11 @@ def run(now: datetime | None = None) -> int:
         prices.fetch(tickers)
     else:
         log.warning("Run-time limit near; skipping price download")
-    ranged = 0
     for iid in keep_ids:
-        it, s, stocks, _ = mapped[iid]
-        for st in stocks:
+        for st in mapped[iid][2]:
             df = prices.get(yahoo_ticker(st.symbol, st.is_index))
-            if df is None:
-                continue
-            st.expected_range = expected_range(df, s.severity, s.direction)
-            if st.expected_range:
-                ranged += 1
-            if not st.is_index:
+            if df is not None and not st.is_index:
                 st.is_penny = is_penny(float(df["Close"].iloc[-1]), st.market_cap_cr)
-    stats["stocks_with_range"] = ranged
 
     # Stage 6: final ranking
     score_of = {i: rank_score(mapped[i][1], mapped[i][0], mapped[i][2]) for i in keep_ids}
@@ -189,13 +182,43 @@ def run(now: datetime | None = None) -> int:
             why_it_matters=s.why_it_matters, affected_sectors=s.affected_sectors,
             stocks=stocks, unmapped_companies=unmapped))
 
+    # Stage 6b: trend forecasts (the core output) and expected ranges skewed by them
+    market_trend, forecasts = build_forecasts(digest_items, prices, settings)
+    stats["stocks_with_trend"] = sum(1 for k in forecasts if forecasts[k] is not None)
+    ranged = 0
+    for d_it in digest_items:
+        for st in d_it.stocks:
+            df = prices.get(yahoo_ticker(st.symbol, st.is_index))
+            if df is None:
+                continue
+            st.trend = forecasts.get((st.symbol, st.is_index))
+            st.expected_range = expected_range(df, d_it.severity,
+                                               skew_direction(st.trend, d_it.direction))
+            ranged += bool(st.expected_range)
+    stats["stocks_with_range"] = ranged
+    if market_trend:
+        h1 = market_trend.horizons[0]
+        log.info("Market (%s) next-session call: %s (score %+.2f, %s conviction)",
+                 market_trend.symbol, h1.call, h1.score, h1.conviction)
+
     # Market mood (3 lines) from the top items
     from scoring.mood import market_mood
     mood: list[str] = []
     if deadline.ok(30):
         mood = market_mood(judge, context, [d.model_dump(mode="json") for d in digest_items])
 
+    # Candle files for the Charts tab (best effort: never blocks the digest)
+    if settings.get("candles", {}).get("enabled") and deadline.ok(45):
+        try:
+            stats.update(publish_candles(digest_items, market_trend, forecasts, prices, now))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Candle publishing failed: %s", exc)
+
     # Evaluate earlier digests against realised prices
+    try:
+        stats["trend_rows_added"] = evaluate_trend_calls(now, prices, hols)
+    except Exception as exc:  # noqa: BLE001 - evaluation must not block the digest
+        log.warning("Trend evaluation failed: %s", exc)
     try:
         evaluated = evaluate_previous(now, prices)
         stats["evaluation_rows_added"] = evaluated
@@ -207,7 +230,7 @@ def run(now: datetime | None = None) -> int:
     digest = Digest(trading_date=target.isoformat(), mode=plan.mode,
                     missed_sessions=plan.missed_sessions, generated_at=now_ist(), window_start=ws,
                     window_end=we, market_mood=mood, india_vix=vix, india_vix_change_pct=vix_chg,
-                    nifty_prev_close=nifty_close, events=events, source_stats=source_stats,
+                    nifty_prev_close=nifty_close, market_trend=market_trend, events=events, source_stats=source_stats,
                     pipeline_stats=stats, items=digest_items)
     from pipeline.output import write_digest
     day_path, latest = write_digest(digest)
@@ -218,6 +241,82 @@ def run(now: datetime | None = None) -> int:
     log.info("Per-source counts: %s", {k: v["count"] for k, v in source_stats.items()})
     log.info("Pipeline stats: %s", stats)
     return 0
+
+
+def build_forecasts(digest_items: list[DigestItem], prices, settings: dict):
+    """One trend forecast per distinct symbol, blending its candles with every digest item
+    that names it, plus the market (NIFTY 50) forecast. Returns (market_trend, forecasts)."""
+    from volatility.ranges import yahoo_ticker
+    from volatility.trend import NewsSignal, forecast
+    signals: dict[tuple[str, bool], list[NewsSignal]] = {}
+    severity: dict[tuple[str, bool], int] = {}
+    for it in digest_items:
+        for st in it.stocks:
+            key = (st.symbol, st.is_index)
+            signals.setdefault(key, []).append(
+                NewsSignal(it.direction, it.severity, it.confidence, st.relation))
+            severity[key] = max(severity.get(key, 1), it.severity)
+    market_key = (settings["mapping"]["index_symbol"], True)
+    signals.setdefault(market_key, [])
+    forecasts = {}
+    for key, sigs in signals.items():
+        df = prices.get(yahoo_ticker(key[0], key[1]))
+        try:
+            forecasts[key] = forecast(key[0], df, sigs, severity.get(key, 1)) \
+                if df is not None else None
+        except Exception as exc:  # noqa: BLE001 - one symbol must not stop the run
+            log.warning("Trend forecast for %s failed: %s", key[0], exc)
+            forecasts[key] = None
+    return forecasts.get(market_key), forecasts
+
+
+def publish_candles(digest_items: list[DigestItem], market_trend, forecasts, prices,
+                    now: datetime) -> dict:
+    from pipeline.candles import publish
+    from volatility.ranges import yahoo_ticker
+    entries: dict[tuple[str, bool], dict] = {}
+    if market_trend:
+        name = config.settings()["mapping"]["index_symbol"]
+        entries[(name, True)] = {"symbol": name, "name": name, "is_index": True, "expected": None}
+    for it in digest_items:
+        for st in it.stocks:
+            e = entries.setdefault((st.symbol, st.is_index), {
+                "symbol": st.symbol, "name": st.name, "is_index": st.is_index, "expected": None})
+            # The chart shows the range from the most severe item naming the symbol.
+            if st.expected_range and e["expected"] is None:
+                e["expected"] = st.expected_range
+    tickers = [yahoo_ticker(s, i) for s, i in entries]
+    prices.fetch_intraday(tickers)
+    for (sym, idx), e in entries.items():
+        t = yahoo_ticker(sym, idx)
+        e.update(daily=prices.get(t), intraday=prices.get_intraday(t),
+                 trend=forecasts.get((sym, idx)))
+    return publish(list(entries.values()), now)
+
+
+def evaluate_trend_calls(now: datetime, prices, hols) -> int:
+    from pipeline.output import digests_dir, load_digest
+    from pipeline.trend_eval import append_rows, done_keys, evaluate_trends, forecasts_in, \
+        pending, trend_eval_path
+    from volatility.ranges import yahoo_ticker
+    tcfg = config.settings()["trend"]
+    horizons = [int(h["sessions"]) for h in tcfg["horizons"]]
+    ecfg = tcfg.get("evaluation", {})
+    path = trend_eval_path()
+    dates = [p.stem for p in digests_dir().glob("????-??-??.json")]
+    todo = pending(dates, horizons, now.date(), done_keys(path), hols,
+                   int(ecfg.get("lookback_digests", 40)))
+    total = 0
+    for d, h in todo:
+        digest = load_digest(digests_dir() / f"{d}.json")
+        prices.fetch([yahoo_ticker(s, i) for s, i in forecasts_in(digest)])
+        rows = evaluate_trends(digest, h, lambda sym, idx: prices.get(yahoo_ticker(sym, idx)),
+                               float(ecfg.get("sideways_atr_fraction", 0.3)))
+        total += append_rows(rows, path)
+        if rows:
+            hits = sum(r["hit"] for r in rows)
+            log.info("Trend calls for %s, %d-session horizon: %d/%d right", d, h, hits, len(rows))
+    return total
 
 
 def evaluate_previous(now: datetime, prices) -> int:
