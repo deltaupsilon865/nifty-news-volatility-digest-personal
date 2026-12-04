@@ -90,8 +90,57 @@ volatility:
     mixed: 0.5
     uncertain: 0.5
 
+# Trend forecast: the project's core output. Each stock / index gets an up / down / sideways
+# call per horizon, and the Accuracy page judges ONLY whether that call was right.
+# score = (1 - news_weight) * technical + news_weight * news, both in [-1, 1].
+# |score| <= neutral_band -> "sideways". 0 = always commit to up or down (backtested sideways
+# calls were right only ~35% of the time; a weak call is shown as low conviction instead).
+trend:
+  # Weights come from scripts/backtest_trend.py (walk-forward, technical only, NIFTY 50 +
+  # 20 large caps, ~2 years), kept only where they held on BOTH halves of the data:
+  #  - next session: fading the previous day's move and overstretch beat chance; trend,
+  #    momentum and candle patterns did not (they scored below 50%).
+  #  - next week: price vs EMAs, momentum and 5-session drift beat chance.
+  # Re-run the backtest before changing these. Components left out still show on the chart.
+  horizons:
+    - sessions: 1               # next session: close vs the previous close
+      news_weight: 0.5
+      neutral_band: 0.0
+      technical_weights:
+        reversal: 0.6
+        stretch: 0.4
+    - sessions: 5               # one trading week: close 5 sessions later vs the previous close
+      news_weight: 0.3
+      neutral_band: 0.0
+      technical_weights:
+        ema_position: 0.35
+        momentum: 0.35
+        short_term: 0.30
+  conviction:                   # |score| thresholds for directional calls
+    medium: 0.25
+    high: 0.45
+  news:
+    gain: 1.5                   # news = tanh(gain * sum(sign * severity/10 * conf * relation))
+    confidence: {low: 0.6, medium: 0.8, high: 1.0}
+    relation: {direct: 1.0, indirect: 0.5}
+  evaluation:
+    # A "sideways" call is right when |change| <= this many ATRs * sqrt(horizon).
+    sideways_atr_fraction: 0.3
+    lookback_digests: 40        # how far back to look for digests still awaiting an outcome
+
+# Candle charts and technical analysis (Charts tab). Data: Yahoo Finance, free.
+candles:
+  enabled: true
+  history_days: 260             # ~1 year of daily candles (also feeds EMA 200)
+  intraday_interval: 15m
+  intraday_period: 5d
+  ema_periods: [20, 50, 200]
+  rsi_period: 14
+  max_levels: 3
+  pattern_lookback: 10
+
 ranking:
-  max_items: 50                 # daily digest: top 10 must-read + more news
+  max_items: 50                # daily digest: top 10 must-read + more news
   top_must_read: 10
   catchup_max_items: 100        # catch-up digest: one list ranked by severity
   weights:

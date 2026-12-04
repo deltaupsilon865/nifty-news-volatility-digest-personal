@@ -124,16 +124,23 @@ document.addEventListener("mousemove", (e) => {
 document.addEventListener("scroll", hideTip, { passive: true });
 
 /* ---------------- digest rendering ---------------- */
+function trendBadges(tr) {
+  if (!tr || !tr.horizons) return "";
+  return tr.horizons.map((h) => `<span class="tb" title="${esc(Charts.horizonLabel(h.horizon))}: ${esc(h.call)}, ${esc(h.conviction)} conviction (score ${h.score})">${h.horizon === 1 ? "1D" : h.horizon === 5 ? "1W" : h.horizon + "D"} ${Charts.callBadge(h, true)}</span>`).join("");
+}
+const chartHref = (sym) => `#chart=${encodeURIComponent(sym)}`;
+
 function stockLine(s) {
   const er = s.expected_range;
-  let html = `<b>${esc(s.symbol)}</b>`;
+  let html = `<a class="sym" href="${esc(chartHref(s.symbol))}" title="Open ${esc(s.symbol)} chart"><b>${esc(s.symbol)}</b></a>`;
+  if (s.trend) html += ` ${trendBadges(s.trend)}`;
   if (!s.is_index) {
     const b = bucketOf(s);
     html += `<span class="tag ${b === "Penny" ? "penny" : ""}">${esc(b === "Penny" ? "Penny" : b + " cap")}</span>`;
   }
   if (s.relation === "indirect") html += `<span class="tag">indirect</span>`;
-  if (!er) return html + ` · <span class="muted">range n/a</span>`;
-  html += ` · prev ${inr(er.prev_close)} → expected ${inr(er.expected_low)} – ${inr(er.expected_high)}`;
+  if (!er) return html;
+  html += ` · <span class="muted">from ${inr(er.prev_close)}, likely ${inr(er.expected_low)} – ${inr(er.expected_high)}</span>`;
   const q = state.holdings[s.symbol];
   if (q) {
     html += ` · <span class="impact">📌 your ${q.toLocaleString("en-IN")} shares: ${inrShort((er.expected_low - er.prev_close) * q)} / ${inrShort((er.expected_high - er.prev_close) * q)}</span>`;
@@ -196,6 +203,12 @@ function renderDigest() {
     <div class="metric"><div class="label">Updated (IST)</div><div class="value">${esc(fmtIST(dg.generated_at, { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false }))}</div></div>
     <div class="metric"><div class="label">Items</div><div class="value">${dg.items.length}</div></div>
     <div class="metric"><div class="label">India VIX</div>${vix}</div>`;
+  const mc = $("marketCall"), mt = dg.market_trend;
+  mc.hidden = !mt;
+  if (mt) {
+    const rows = mt.horizons.map((h) => `<div class="mc-h"><span class="muted small">${esc(Charts.horizonLabel(h.horizon))}</span><div>${Charts.callBadge(h)} <span class="conv conv-${esc(h.conviction)}">${esc(h.conviction)}</span></div>${h.next_level != null ? `<span class="muted small">next ${esc(h.next_level_kind)} ${inr(h.next_level, 0)}</span>` : ""}</div>`).join("");
+    mc.innerHTML = `<div class="mc-name"><span class="muted small">Market call</span><a href="${esc(chartHref(mt.symbol))}"><b>${esc(mt.symbol)}</b></a><span class="muted small">from ${inr(mt.prev_close, 0)}</span></div>${rows}${mt.drivers && mt.drivers.length ? `<p class="mc-why small">Why: ${esc(mt.drivers.join("; "))}</p>` : ""}`;
+  }
   const mood = $("mood");
   mood.hidden = !(dg.market_mood && dg.market_mood.length);
   mood.innerHTML = (dg.market_mood || []).map((l) => `<p>${esc(l)}</p>`).join("");
@@ -285,58 +298,105 @@ function loadPortfolio(text) {
 }
 
 /* ---------------- accuracy ---------------- */
+async function fetchCSV(url) {
+  try {
+    const r = await fetch(url, { cache: "no-cache" });
+    if (!r.ok) return null;
+    const rows = parseCSV(await r.text()); const head = rows.shift() || [];
+    return rows.map((r) => Object.fromEntries(head.map((h, i) => [h, r[i]])));
+  } catch { return null; }
+}
+const pct = (x) => (x == null ? "—" : Math.round(x * 100) + "%");
+function rate(rows, f) { return rows.length ? rows.filter(f).length / rows.length : null; }
+function hitCell(r, base) {
+  if (r == null) return "—";
+  const cls = base == null ? "" : r > base + 0.005 ? "pos" : r < base - 0.005 ? "neg" : "";
+  return `<span class="${cls}">${pct(r)}</span>`;
+}
+
 async function renderAccuracy() {
   const body = $("accuracyBody");
   if (state.accuracyLoaded) return;
-  let text;
-  try {
-    const r = await fetch("data/evaluation.csv", { cache: "no-cache" });
-    if (!r.ok) throw new Error();
-    text = await r.text();
-  } catch {
-    body.innerHTML = `<div class="empty">No evaluations yet. They appear after the first trading session following a digest.</div>`;
-    return;
+  const [trend, ranges] = await Promise.all([fetchCSV("data/trend_evaluation.csv"), fetchCSV("data/evaluation.csv")]);
+  let html = "";
+  if (!trend || !trend.length) {
+    html += `<div class="empty">No trend calls have been checked yet. Next-session calls are checked once that session has closed, and next-week calls 5 sessions later. A coin flip would score 50%.</div>`;
+  } else {
+    const hit = (d) => d.hit === "True";
+    const up = (d) => +d.change_pct > 0;
+    const persist = (d) => d.prev_session_change_pct !== "" && (+d.prev_session_change_pct > 0) === (+d.change_pct > 0);
+    const H = [...new Set(trend.map((d) => +d.horizon))].sort((a, b) => a - b);
+    const hname = (h) => (h === 1 ? "Next session" : h === 5 ? "Next week" : `${h} sessions`);
+    const by = (h) => trend.filter((d) => +d.horizon === h);
+    const market = trend.filter((d) => d.is_market === "True" && +d.horizon === 1);
+    html += `<div class="metrics">
+      ${H.map((h) => `<div class="metric"><div class="label">${hname(h)} calls right</div><div class="value">${pct(rate(by(h), hit))}</div><div class="delta">${by(h).length} calls · always-up ${pct(rate(by(h), up))}</div></div>`).join("")}
+      <div class="metric"><div class="label">NIFTY 50 next-session</div><div class="value">${pct(rate(market, hit))}</div><div class="delta">${market.length} market calls</div></div>
+      <div class="metric"><div class="label">Sessions checked</div><div class="value">${new Set(trend.map((d) => d.trading_date)).size}</div></div>
+    </div>`;
+
+    // Hit rate per session (next-session horizon) with a 50% coin-flip line
+    const h1 = by(H[0]);
+    const days = [...new Set(h1.map((d) => d.trading_date))].sort().slice(-40);
+    if (days.length) {
+      const W = 640, Hh = 190, pb = 24, pt = 14, step = (W - 40) / days.length, bw = Math.min(26, step * 0.7);
+      const y = (v) => pt + (1 - v) * (Hh - pt - pb);
+      const bars = days.map((d, i) => {
+        const g = h1.filter((r) => r.trading_date === d); const v = rate(g, hit);
+        const x = 30 + i * step + (step - bw) / 2;
+        return `<rect x="${x.toFixed(1)}" y="${y(v).toFixed(1)}" width="${bw.toFixed(1)}" height="${(Hh - pb - y(v)).toFixed(1)}" rx="3" fill="${v >= 0.5 ? "var(--up)" : "var(--down)"}" opacity="0.85"><title>${esc(d)}: ${Math.round(v * 100)}% of ${g.length} calls right</title></rect>`;
+      }).join("");
+      const labels = [0, days.length - 1].filter((v, i, a) => a.indexOf(v) === i).map((i) => `<text x="${(30 + i * step + step / 2).toFixed(1)}" y="${Hh - 6}" font-size="11" text-anchor="middle" fill="var(--ink-3)">${esc(days[i].slice(5))}</text>`).join("");
+      html += `<h2 class="section-title">${hname(H[0])} calls right, by session</h2>
+        <div class="chart" style="max-width:680px"><svg viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Share of trend calls that were right, per session">
+        ${[0, 0.5, 1].map((v) => `<line x1="30" x2="${W}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)" ${v === 0.5 ? 'stroke-dasharray="4 3" stroke="var(--ink-3)"' : ""}/><text x="0" y="${y(v) + 4}" font-size="11" fill="var(--ink-3)">${v * 100}%</text>`).join("")}
+        ${bars}${labels}</svg></div>`;
+    }
+
+    // Breakdown table: horizon x group, against naive baselines on the same rows
+    const groups = [
+      ["All calls", () => true], ["Up calls", (d) => d.call === "up"], ["Down calls", (d) => d.call === "down"],
+      ["High conviction", (d) => d.conviction === "high" && d.call !== "sideways"],
+      ["Medium conviction", (d) => d.conviction === "medium" && d.call !== "sideways"],
+      ["Low conviction", (d) => d.conviction === "low" && d.call !== "sideways"],
+      ["With news", (d) => d.news_score !== ""], ["Candles only (no news)", (d) => d.news_score === ""],
+      ["Indices", (d) => d.is_index === "True"], ["Stocks", (d) => d.is_index !== "True"],
+    ];
+    html += `<h2 class="section-title">Breakdown</h2><div class="table-wrap"><table><thead><tr><th>Horizon</th><th>Group</th><th class="num">Calls</th><th class="num">Right</th><th class="num">Always up</th><th class="num">Repeat last day</th></tr></thead><tbody>`;
+    for (const h of H) {
+      for (const [name, f] of groups) {
+        const g = by(h).filter(f); if (!g.length) continue;
+        const base = Math.max(rate(g, up) ?? 0, rate(g.filter((d) => d.prev_session_change_pct !== ""), persist) ?? 0);
+        html += `<tr><td>${hname(h)}</td><td>${esc(name)}</td><td class="num">${g.length}</td><td class="num">${hitCell(rate(g, hit), base)}</td><td class="num">${pct(rate(g, up))}</td><td class="num">${pct(rate(g.filter((d) => d.prev_session_change_pct !== ""), persist))}</td></tr>`;
+      }
+    }
+    html += `</tbody></table></div><p class="muted small">"Always up" and "repeat last day" are naive guesses on the same stock-days. Green means the forecast beat both, red means it did worse than at least one. Small samples swing a lot; judge after a few dozen sessions.</p>`;
+
+    const recent = trend.slice().sort((a, b) => b.trading_date.localeCompare(a.trading_date) || a.horizon - b.horizon || a.symbol.localeCompare(b.symbol)).slice(0, 250);
+    html += `<h2 class="section-title">Call log</h2><div class="table-wrap"><table><thead><tr>${["Digest", "Horizon", "Symbol", "Call", "Conviction", "From", "To", "Change", "Right?"].map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>
+      ${recent.map((d) => `<tr><td>${esc(d.trading_date)}</td><td>${esc(hname(+d.horizon))}</td><td><a href="${esc(chartHref(d.symbol))}">${esc(d.symbol)}</a></td><td>${Charts.callBadge({ call: d.call }, true)}</td><td>${esc(d.conviction)}</td><td class="num">${esc(d.ref_date.slice(5))} ${esc(d.ref_close)}</td><td class="num">${esc(d.outcome_date.slice(5))} ${esc(d.outcome_close)}</td><td class="num ${+d.change_pct >= 0 ? "pos" : "neg"}">${+d.change_pct >= 0 ? "+" : ""}${(+d.change_pct).toFixed(2)}%</td><td>${d.hit === "True" ? "✓" : "✗"}</td></tr>`).join("")}
+    </tbody></table></div>`;
   }
-  const rows = parseCSV(text); const head = rows.shift() || [];
-  const data = rows.map((r) => Object.fromEntries(head.map((h, i) => [h, r[i]])));
-  if (!data.length) { body.innerHTML = `<div class="empty">No evaluations yet.</div>`; return; }
+  html += `<details class="pipeline"><summary>Range estimates (context only, not scored)</summary><div id="rangeAccuracy"></div></details>`;
+  body.innerHTML = html;
+  renderRangeAccuracy(ranges);
+  state.accuracyLoaded = true;
+}
+
+function renderRangeAccuracy(data) {
+  const box = $("rangeAccuracy");
+  if (!data || !data.length) { box.innerHTML = `<p class="muted small">No range checks yet.</p>`; return; }
   const within = data.filter((d) => d.within_range === "True").length / data.length;
-  const dirRows = data.filter((d) => d.direction_hit === "True" || d.direction_hit === "False");
-  const dirHit = dirRows.length ? dirRows.filter((d) => d.direction_hit === "True").length / dirRows.length : null;
-  const sessions = new Set(data.map((d) => d.trading_date)).size;
   const bands = [["1-3", 1, 3], ["4-6", 4, 6], ["7-8", 7, 8], ["9-10", 9, 10]].map(([label, a, b]) => {
     const g = data.filter((d) => +d.severity >= a && +d.severity <= b);
     const ratios = g.map((d) => parseFloat(d.range_ratio)).filter(Number.isFinite);
     return { label, n: g.length, within: g.length ? g.filter((d) => d.within_range === "True").length / g.length : null,
              ratio: ratios.length ? ratios.reduce((s, v) => s + v, 0) / ratios.length : null };
   });
-  const W = 520, H = 200, pb = 26, pt = 18, bw = 64, gap = (W - bands.length * bw) / (bands.length + 1);
-  const bars = bands.map((b, i) => {
-    const x = gap + i * (bw + gap); const v = b.within ?? 0; const h = (H - pb - pt) * v; const y = H - pb - h;
-    return `<rect x="${x}" y="${y}" width="${bw}" height="${Math.max(0, h)}" rx="4" fill="var(--accent)"><title>Severity ${b.label}: ${b.within == null ? "no data" : Math.round(v * 100) + "% within range"} (${b.n} stock-days)</title></rect>
-      <text x="${x + bw / 2}" y="${y - 5}" text-anchor="middle" font-size="11" fill="var(--ink-2)">${b.within == null ? "—" : Math.round(v * 100) + "%"}</text>
-      <text x="${x + bw / 2}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--ink-3)">Severity ${b.label}</text>`;
-  }).join("");
-  const recent = data.slice().sort((a, b) => b.trading_date.localeCompare(a.trading_date) || a.rank - b.rank).slice(0, 200);
-  body.innerHTML = `
-    <div class="metrics">
-      <div class="metric"><div class="label">Sessions evaluated</div><div class="value">${sessions}</div></div>
-      <div class="metric"><div class="label">Stock-days</div><div class="value">${data.length}</div></div>
-      <div class="metric"><div class="label">Within expected range</div><div class="value">${Math.round(within * 100)}%</div></div>
-      <div class="metric"><div class="label">Direction correct</div><div class="value">${dirHit == null ? "—" : Math.round(dirHit * 100) + "%"}</div></div>
-    </div>
-    <h2 class="section-title">Share of stock-days inside the expected range, by severity</h2>
-    <div class="chart" style="max-width:560px"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Within-range rate by severity band">
-      <line x1="0" x2="${W}" y1="${H - pb}" y2="${H - pb}" stroke="var(--grid)"/>${bars}</svg></div>
-    <div class="table-wrap" style="margin-top:12px"><table><thead><tr><th>Severity</th><th class="num">Stock-days</th><th class="num">Within range</th><th class="num">Actual ÷ expected range</th></tr></thead><tbody>
-      ${bands.map((b) => `<tr><td>${b.label}</td><td class="num">${b.n}</td><td class="num">${b.within == null ? "—" : Math.round(b.within * 100) + "%"}</td><td class="num">${b.ratio == null ? "—" : b.ratio.toFixed(2)}</td></tr>`).join("")}
-    </tbody></table></div>
-    <p class="muted small">"Actual ÷ expected range" near 1.0 means the ranges are well calibrated. Above 1 means moves were bigger than expected.</p>
-    <h2 class="section-title">Daily detail</h2>
-    <div class="table-wrap"><table><thead><tr>${["Date", "Symbol", "Sev", "Direction", "Prev close", "Expected low", "Expected high", "Actual low", "Actual high", "Close", "In range", "Dir. hit"].map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>
-      ${recent.map((d) => `<tr><td>${esc(d.trading_date)}</td><td>${esc(d.symbol)}</td><td class="num">${esc(d.severity)}</td><td>${esc(d.direction)}</td><td class="num">${esc(d.prev_close)}</td><td class="num">${esc(d.expected_low)}</td><td class="num">${esc(d.expected_high)}</td><td class="num">${esc(d.actual_low)}</td><td class="num">${esc(d.actual_high)}</td><td class="num">${esc(d.actual_close)}</td><td>${d.within_range === "True" ? "✓ yes" : "✗ no"}</td><td>${d.direction_hit === "True" ? "✓" : d.direction_hit === "False" ? "✗" : "—"}</td></tr>`).join("")}
+  box.innerHTML = `<p class="muted small">How often the session's high and low stayed inside the estimated range. This shows how far prices moved, which the trend score ignores. ${data.length} stock-days, ${pct(within)} inside the range.</p>
+    <div class="table-wrap"><table><thead><tr><th>Severity</th><th class="num">Stock-days</th><th class="num">Within range</th><th class="num">Actual ÷ expected range</th></tr></thead><tbody>
+      ${bands.map((b) => `<tr><td>${b.label}</td><td class="num">${b.n}</td><td class="num">${pct(b.within)}</td><td class="num">${b.ratio == null ? "—" : b.ratio.toFixed(2)}</td></tr>`).join("")}
     </tbody></table></div>`;
-  state.accuracyLoaded = true;
 }
 
 /* ---------------- wiring ---------------- */
@@ -389,20 +449,37 @@ function bind() {
     state.holdings = {}; $("portfolioStatus").textContent = ""; $("clearPortfolio").hidden = true; renderDigest();
   });
   document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((x) => { x.classList.toggle("active", x === t); x.setAttribute("aria-selected", x === t); });
     const v = t.dataset.view;
-    $("view-digest").hidden = v !== "digest"; $("view-accuracy").hidden = v !== "accuracy";
-    $("sidebar").style.display = v === "digest" ? "" : "none";
-    if (v === "accuracy") renderAccuracy();
+    if (v === "charts") location.hash = "chart";
+    else if (v === "accuracy") location.hash = "accuracy";
+    else { history.pushState(null, "", location.pathname + location.search); route(); }
   }));
+  window.addEventListener("hashchange", route);
   $("filtersToggle").addEventListener("click", () => {
     const sb = $("sidebar"); sb.classList.toggle("open");
     $("filtersToggle").setAttribute("aria-expanded", sb.classList.contains("open"));
   });
 }
 
+function showView(v) {
+  document.querySelectorAll(".tab").forEach((x) => { const on = x.dataset.view === v; x.classList.toggle("active", on); x.setAttribute("aria-selected", on); });
+  for (const name of ["digest", "charts", "accuracy"]) $(`view-${name}`).hidden = name !== v;
+  $("sidebar").style.display = v === "digest" ? "" : "none";
+  document.querySelector(".layout").classList.toggle("wide", v !== "digest");
+}
+
+// #chart=SYMBOL opens a chart (bookmarkable), #accuracy the tracker, anything else the digest.
+function route() {
+  const h = decodeURIComponent(location.hash.slice(1));
+  if (h === "chart" || h.startsWith("chart=")) {
+    showView("charts"); Charts.show(h.startsWith("chart=") ? h.slice(6) : null); window.scrollTo(0, 0);
+  } else if (h === "accuracy") {
+    showView("accuracy"); renderAccuracy();
+  } else showView("digest");
+}
+
 async function init() {
-  bind(); renderChips();
+  bind(); renderChips(); route();
   try {
     try { state.dates = await getJSON("data/digests/index.json"); } catch { state.dates = []; }
     if (!state.dates.length) {

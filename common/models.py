@@ -100,6 +100,38 @@ class ExpectedRange(BaseModel):
     history: list[PricePoint] = Field(default_factory=list)
 
 
+TrendCall = Literal["up", "down", "sideways"]
+Conviction = Literal["low", "medium", "high"]
+
+
+class HorizonForecast(BaseModel):
+    """Where the price is expected to go over the next `horizon` sessions. The call (up /
+    down / sideways) is what accuracy is judged on; the range and level are context only."""
+
+    horizon: int  # sessions ahead: 1 = the digest's trading session
+    call: TrendCall
+    score: float  # combined signal in [-1, 1]; sign = direction, size = strength
+    conviction: Conviction
+    range_low: float | None = None
+    range_high: float | None = None
+    next_level: float | None = None  # nearest resistance (up call) or support (down call)
+    next_level_kind: Literal["support", "resistance"] | None = None
+
+
+class TrendForecast(BaseModel):
+    symbol: str
+    as_of: str  # date of the last completed daily candle used
+    prev_close: float
+    atr_pct: float | None = None
+    technical: dict[str, float] = Field(default_factory=dict)  # component -> [-1, 1]
+    news_score: float | None = None  # [-1, 1]; None when no directional news
+    drivers: list[str] = Field(default_factory=list)  # plain-English reasons, strongest first
+    horizons: list[HorizonForecast] = Field(default_factory=list)
+
+    def for_horizon(self, h: int) -> HorizonForecast | None:
+        return next((x for x in self.horizons if x.horizon == h), None)
+
+
 class StockImpact(BaseModel):
     symbol: str  # NSE symbol, or index name such as "NIFTY 50"
     name: str
@@ -110,6 +142,7 @@ class StockImpact(BaseModel):
     market_cap_cr: float | None = None
     is_penny: bool = False
     expected_range: ExpectedRange | None = None
+    trend: TrendForecast | None = None
 
 
 class DigestItem(BaseModel):
@@ -155,6 +188,7 @@ class Digest(BaseModel):
     india_vix: float | None = None
     india_vix_change_pct: float | None = None
     nifty_prev_close: float | None = None
+    market_trend: TrendForecast | None = None  # NIFTY 50 forecast: "where the market goes"
     events: list[EventEntry] = Field(default_factory=list)
     source_stats: dict[str, dict[str, float | int | str]] = Field(default_factory=dict)
     pipeline_stats: dict[str, float | int | str] = Field(default_factory=dict)

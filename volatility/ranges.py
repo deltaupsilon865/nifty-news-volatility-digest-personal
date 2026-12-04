@@ -16,8 +16,25 @@ from common.models import ExpectedRange, PricePoint
 log = get_logger("volatility")
 
 
+OHLCV = ["Open", "High", "Low", "Close", "Volume"]
+
+
 def vcfg() -> dict:
     return config.settings()["volatility"]
+
+
+def ccfg() -> dict:
+    return config.settings().get("candles", {})
+
+
+def history_days() -> int:
+    """Daily bars kept per ticker: enough for the expected range and, when candle charts are
+    on, about a year for the charts and EMA 200. Expected ranges only use the last
+    `atr_window` bars, so a longer history does not change them."""
+    days = int(vcfg()["history_days"])
+    if ccfg().get("enabled"):
+        days = max(days, int(ccfg().get("history_days", 260)))
+    return days
 
 
 def yahoo_ticker(symbol: str, is_index: bool = False) -> str:
@@ -85,11 +102,15 @@ class PriceStore:
         self.today = today or date.today()
         self.frames: dict[str, pd.DataFrame] = {}
         self.failed: set[str] = set()
+        self.intraday: dict[str, pd.DataFrame] = {}
+        self.intraday_failed: set[str] = set()
         self._load_cache()
 
     @property
     def _cache_file(self) -> Path:
-        return self.cache_dir / f"{self.today:%Y-%m-%d}.json"
+        # The history length is part of the name so a cache written with a shorter history
+        # (or before Volume was kept) is never reused for the charts.
+        return self.cache_dir / f"{self.today:%Y-%m-%d}-d{history_days()}v.json"
 
     def _load_cache(self) -> None:
         try:
@@ -120,8 +141,8 @@ class PriceStore:
             return
         import yfinance as yf
 
-        days = int(vcfg()["history_days"])
-        period = f"{max(3, days // 20 + 1)}mo"
+        days = history_days()
+        period = f"{max(3, days // 20 + 1)}mo" if days <= 120 else "1y" if days <= 240 else "2y"
         for i in range(0, len(need), 50):
             chunk = need[i:i + 50]
             try:
@@ -134,7 +155,8 @@ class PriceStore:
             for t in chunk:
                 try:
                     df = data[t] if isinstance(data.columns, pd.MultiIndex) else data
-                    df = df[["Open", "High", "Low", "Close"]].dropna().tail(days)
+                    cols = [k for k in OHLCV if k in df.columns]
+                    df = df[cols].dropna(subset=["Open", "High", "Low", "Close"]).tail(days)
                 except (KeyError, TypeError):
                     df = pd.DataFrame()
                 if df.empty:
@@ -146,6 +168,68 @@ class PriceStore:
             log.info("No price data for %d tickers (e.g. %s)", len(self.failed),
                      sorted(self.failed)[:5])
         self._save_cache()
+
+    @property
+    def _intraday_cache_file(self) -> Path:
+        return self.cache_dir / f"{self.today:%Y-%m-%d}-intraday.json"
+
+    def fetch_intraday(self, tickers: list[str]) -> None:
+        """15-minute bars for the last few sessions (Yahoo keeps 60 days of them). Same
+        batching and same-day cache as the daily download; failures only mean no intraday
+        chart for that symbol."""
+        if not self.intraday:
+            try:
+                raw = json.loads(self._intraday_cache_file.read_text(encoding="utf-8"))
+                for t, recs in raw.items():
+                    df = pd.DataFrame(recs)
+                    if not df.empty:
+                        df.index = pd.to_datetime(df.pop("ts"), unit="s", utc=True)
+                        self.intraday[t] = df
+            except (OSError, ValueError):
+                pass
+        need = [t for t in dict.fromkeys(tickers)
+                if t not in self.intraday and t not in self.intraday_failed]
+        if not need:
+            return
+        import yfinance as yf
+
+        interval = str(ccfg().get("intraday_interval", "15m"))
+        period = str(ccfg().get("intraday_period", "5d"))
+        for i in range(0, len(need), 50):
+            chunk = need[i:i + 50]
+            try:
+                data = yf.download(chunk, period=period, interval=interval, group_by="ticker",
+                                   auto_adjust=False, threads=True, progress=False)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("yfinance intraday download failed for %d tickers: %s", len(chunk), exc)
+                self.intraday_failed.update(chunk)
+                continue
+            for t in chunk:
+                try:
+                    df = data[t] if isinstance(data.columns, pd.MultiIndex) else data
+                    cols = [k for k in OHLCV if k in df.columns]
+                    df = df[cols].dropna(subset=["Open", "High", "Low", "Close"])
+                except (KeyError, TypeError):
+                    df = pd.DataFrame()
+                if df.empty:
+                    self.intraday_failed.add(t)
+                    continue
+                idx = pd.to_datetime(df.index)
+                df.index = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+                self.intraday[t] = df.astype(float)
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            out = {}
+            for t, df in self.intraday.items():
+                d = df.copy()
+                d.insert(0, "ts", (d.index.asi8 // 10**9).astype("int64"))
+                out[t] = d.to_dict(orient="records")
+            self._intraday_cache_file.write_text(json.dumps(out), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001 - cache is best effort
+            log.debug("Intraday cache save failed: %s", exc)
+
+    def get_intraday(self, ticker: str) -> pd.DataFrame | None:
+        return self.intraday.get(ticker)
 
     def get(self, ticker: str) -> pd.DataFrame | None:
         return self.frames.get(ticker)
